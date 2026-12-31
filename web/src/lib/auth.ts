@@ -6,7 +6,19 @@ import {
 import { config } from '../config';
 import { rememberCsrf, clearCsrf, csrfForApi } from './graphql';
 
-export const register = (email:string, handle:string, password:string) => signUp({username:email,password,options:{userAttributes:{email,'custom:handle':handle}}});
+export const register = (email: string, handle: string, password: string) =>
+  signUp({
+    username: email,
+    password,
+    options: {
+      userAttributes: {
+        email,
+        name: handle,
+        updated_at: String(Math.floor(Date.now() / 1000)),
+        'custom:handle': handle,
+      },
+    },
+  });
 export const confirmRegistration = (email:string, code:string) => confirmSignUp({username:email,confirmationCode:code});
 export const resendRegistrationCode = (email:string) => resendSignUpCode({username:email});
 export const login = (email:string,password:string) => signIn({username:email,password,options:{authFlowType:'USER_SRP_AUTH'}});
