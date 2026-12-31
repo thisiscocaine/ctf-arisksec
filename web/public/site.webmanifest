@@ -1,0 +1,9 @@
+{
+  "name": "CTF-arisksec Global Cyber Arena",
+  "short_name": "CTF-arisksec",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#101914",
+  "theme_color": "#101914",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

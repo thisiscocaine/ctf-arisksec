@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="CTF-arisksec badge">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#c6f7d0"/><stop offset="1" stop-color="#69d48c"/></linearGradient></defs>
+  <rect x="10" y="10" width="236" height="236" rx="52" fill="#142019" stroke="#456b4f" stroke-width="5"/>
+  <path d="M128 42 198 69v57c0 46-28 76-70 99-42-23-70-53-70-99V69z" fill="#1c2b21" stroke="url(#g)" stroke-width="8"/>
+  <path d="m92 129 24 24 49-52" fill="none" stroke="url(#g)" stroke-linecap="round" stroke-linejoin="round" stroke-width="13"/>
+</svg>

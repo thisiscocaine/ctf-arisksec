@@ -1,0 +1,24 @@
+{
+  "name": "ctf-arisksec-infrastructure",
+  "version": "2.1.0",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "synth": "cdk synth",
+    "deploy": "cdk deploy --all"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "2.279.0",
+    "constructs": "10.4.2"
+  },
+  "devDependencies": {
+    "aws-cdk": "2.1151.0",
+    "@types/node": "22.20.8",
+    "ts-node": "10.9.2",
+    "typescript": "5.9.3",
+    "esbuild": "0.28.2"
+  },
+  "engines": {
+    "node": ">=22.12.0 <23"
+  }
+}
