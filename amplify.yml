@@ -1,19 +1,24 @@
+
 version: 1
+
 frontend:
   phases:
     preBuild:
       commands:
         - nvm use 22
         - node --version
-        - cd web && npm install --no-fund
-        - cd web && npm audit --audit-level=high
+        - npm --prefix web ci --no-fund --no-audit
+        - npm --prefix web audit --audit-level=high
+
     build:
       commands:
-        - cd web && npm run build
+        - npm --prefix web run build
+
   artifacts:
     baseDirectory: web/dist
     files:
       - '**/*'
+
   cache:
     paths:
       - web/node_modules/**/*
