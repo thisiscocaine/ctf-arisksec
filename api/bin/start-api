@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+# ECS starts the Rails API only after the one-shot bootstrap/migration
+# container exits successfully. The runtime principal has DML-only grants.
+: "${DB_PASSWORD:?Application database password is required}"
+exec bundle exec puma -C config/puma.rb

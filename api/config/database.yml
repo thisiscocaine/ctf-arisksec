@@ -1,0 +1,32 @@
+default: &default
+  adapter: mysql2
+  encoding: utf8mb4
+  pool: <%= ENV.fetch('RAILS_MAX_THREADS', 5) %>
+  connect_timeout: 5
+  read_timeout: 10
+  write_timeout: 10
+
+development:
+  <<: *default
+  database: ctf_arisksec_development
+  username: <%= ENV.fetch('DB_USERNAME', 'root') %>
+  password: <%= ENV.fetch('DB_PASSWORD', 'password') %>
+  host: <%= ENV.fetch('DB_HOST', '127.0.0.1') %>
+  port: <%= ENV.fetch('DB_PORT', 3306) %>
+
+test:
+  <<: *default
+  database: ctf_arisksec_test
+  username: <%= ENV.fetch('DB_USERNAME', 'root') %>
+  password: <%= ENV.fetch('DB_PASSWORD', 'password') %>
+  host: <%= ENV.fetch('DB_HOST', '127.0.0.1') %>
+  port: <%= ENV.fetch('DB_PORT', 3306) %>
+
+production:
+  <<: *default
+  database: <%= ENV.fetch('DB_NAME') %>
+  username: <%= ENV.fetch('DB_USERNAME') %>
+  password: <%= ENV.fetch('DB_PASSWORD') %>
+  host: <%= ENV.fetch('DB_HOST') %>
+  port: <%= ENV.fetch('DB_PORT', 3306) %>
+  ssl_mode: <%= ENV.fetch('DB_SSL_MODE', 'VERIFY_IDENTITY') %>

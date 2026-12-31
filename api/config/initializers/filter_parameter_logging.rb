@@ -1,0 +1,1 @@
+Rails.application.config.filter_parameters += %i[password token access_token id_token authorization cookie flag secret code csrf_token invite_code credential attestation_object authenticator_data signature]
