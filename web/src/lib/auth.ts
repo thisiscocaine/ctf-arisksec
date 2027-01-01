@@ -143,7 +143,13 @@ export async function continueLogin(challengeResponse: string) {
 }
 
 export async function startPasswordReset(email: string) {
-  return apiPost('/auth/password-recovery', { email: normalizeEmail(email) }, false);
+  // Forgot-password requests are anonymous; never attach an existing API cookie.
+  return apiPost(
+    '/auth/password-recovery',
+    { email: normalizeEmail(email) },
+    false,
+    'omit',
+  );
 }
 
 export async function finishPasswordReset(
@@ -153,7 +159,9 @@ export async function finishPasswordReset(
 ) {
   validateNewPassword(newPassword);
   const confirmationCode = code.trim();
-  if (!confirmationCode) throw new Error('Enter the password recovery code.');
+  if (!/^[0-9]{4,10}$/.test(confirmationCode)) {
+    throw new Error('Enter the numeric recovery code sent to your email.');
+  }
 
   return apiPut('/auth/password-recovery', {
     email: normalizeEmail(email),
@@ -202,6 +210,7 @@ async function apiPost(
   path: string,
   body: unknown,
   requireCsrf = true,
+  credentials: RequestCredentials = 'include',
 ): Promise<ApiPayload> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -212,7 +221,7 @@ async function apiPost(
 
   const response = await fetch(apiUrl(path), {
     method: 'POST',
-    credentials: 'include',
+    credentials,
     headers,
     body: JSON.stringify(body),
     cache: 'no-store',
@@ -227,7 +236,7 @@ async function apiPost(
 async function apiPut(path: string, body: unknown): Promise<ApiPayload> {
   const response = await fetch(apiUrl(path), {
     method: 'PUT',
-    credentials: 'include',
+    credentials: 'omit',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -515,7 +524,7 @@ export async function loginWithPasskey() {
     );
   }
 
-  const init = await apiPost('/auth/passkeys/authentication/options', {}, false);
+  const init = await apiPost('/auth/passkeys/authentication/options', {}, false, 'omit');
   if (!init.options || typeof init.challengeId !== 'string') {
     throw new Error('The server returned invalid passkey authentication data.');
   }
@@ -535,6 +544,7 @@ export async function loginWithPasskey() {
       credential: serializeCredential(credential),
     },
     false,
+    'include',
   );
 
   if (!payload.csrfToken || !payload.user || typeof payload.user !== 'object') {
