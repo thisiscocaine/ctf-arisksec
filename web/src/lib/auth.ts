@@ -125,31 +125,54 @@ export async function resendRegistrationCode(handle: string) {
   return resendSignUpCode({ username: normalizeHandle(handle) });
 }
 
+function isAlreadyAuthenticatedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+
+  const value = error as { name?: unknown; message?: unknown };
+  const name = typeof value.name === 'string' ? value.name : '';
+  const message = typeof value.message === 'string' ? value.message : '';
+
+  return (
+    name === 'UserAlreadyAuthenticatedException' ||
+    name === 'AuthUserAlreadyAuthenticatedException' ||
+    /there is already a signed in user/i.test(message)
+  );
+}
+
 /** Email sign-in is intentional because email is configured as a Cognito alias. */
 export async function login(email: string, password: string) {
   if (!password) throw new Error('Enter your password.');
 
-  return signIn({
+  const input = {
     username: normalizeEmail(email),
     password,
-    options: { authFlowType: 'USER_SRP_AUTH' },
-  });
+    options: { authFlowType: 'USER_SRP_AUTH' as const },
+  };
+
+  try {
+    return await signIn(input);
+  } catch (error) {
+    // A prior failed API exchange can leave Amplify signed in even though the
+    // React application remains on the login screen. Recover that local state
+    // once, then retry the user's explicit sign-in attempt.
+    if (!isAlreadyAuthenticatedError(error)) throw error;
+
+    await abortAuthentication();
+    return signIn(input);
+  }
 }
 
 export async function continueLogin(challengeResponse: string) {
-  const response = challengeResponse.trim();
-  if (!response) throw new Error('Enter the requested verification response.');
-  return confirmSignIn({ challengeResponse: response });
+  // Do not trim the answer: Cognito may request a password challenge, and
+  // leading/trailing spaces can be part of a user's password.
+  if (typeof challengeResponse !== 'string' || !challengeResponse.trim() || challengeResponse.length > 2048) {
+    throw new Error('Enter the requested verification response.');
+  }
+  return confirmSignIn({ challengeResponse });
 }
 
 export async function startPasswordReset(email: string) {
-  // Forgot-password requests are anonymous; never attach an existing API cookie.
-  return apiPost(
-    '/auth/password-recovery',
-    { email: normalizeEmail(email) },
-    false,
-    'omit',
-  );
+  return apiPost('/auth/password-recovery', { email: normalizeEmail(email) }, false);
 }
 
 export async function finishPasswordReset(
@@ -160,7 +183,7 @@ export async function finishPasswordReset(
   validateNewPassword(newPassword);
   const confirmationCode = code.trim();
   if (!/^[0-9]{4,10}$/.test(confirmationCode)) {
-    throw new Error('Enter the numeric recovery code sent to your email.');
+    throw new Error('Enter the numeric password recovery code sent to your email.');
   }
 
   return apiPut('/auth/password-recovery', {
@@ -210,7 +233,6 @@ async function apiPost(
   path: string,
   body: unknown,
   requireCsrf = true,
-  credentials: RequestCredentials = 'include',
 ): Promise<ApiPayload> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -221,7 +243,7 @@ async function apiPost(
 
   const response = await fetch(apiUrl(path), {
     method: 'POST',
-    credentials,
+    credentials: 'include',
     headers,
     body: JSON.stringify(body),
     cache: 'no-store',
@@ -236,7 +258,7 @@ async function apiPost(
 async function apiPut(path: string, body: unknown): Promise<ApiPayload> {
   const response = await fetch(apiUrl(path), {
     method: 'PUT',
-    credentials: 'omit',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -287,7 +309,7 @@ export async function restoreBackendSession() {
   return payload.user;
 }
 
-export async function closeBackendSession() {
+async function revokeBackendSession(): Promise<void> {
   const csrf = await csrfForApi();
   const response = await fetch(apiUrl('/auth/session'), {
     method: 'DELETE',
@@ -301,14 +323,38 @@ export async function closeBackendSession() {
   });
 
   if (!response.ok) {
-    // The Rails cookie is HttpOnly; the browser must not try to clear it.
-    // Treat logout as successful only after the backend confirms revocation.
     throw new Error(
       'Secure sign-out could not be confirmed. Check your connection and retry.',
     );
   }
+}
 
+/**
+ * Abort a Cognito sign-in that did not become a usable Rails API session.
+ * Server-side revocation is attempted first, but local Cognito sign-out is
+ * always attempted even when the API/DNS is unavailable. The browser never
+ * edits or clears the HttpOnly API cookie itself.
+ */
+export async function abortAuthentication(): Promise<void> {
+  try {
+    await revokeBackendSession();
+  } catch {
+    // The API may be unavailable or the session may not have been created.
+    // Keep the failure local; do not leave the Cognito user signed in.
+  } finally {
+    clearCsrf();
+  }
+
+  // Only this browser's Cognito session is cleared. Do not globally revoke
+  // the user's sessions on other devices during a failed login attempt.
+  await signOut({ global: false });
+}
+
+export async function closeBackendSession() {
+  await revokeBackendSession();
   clearCsrf();
+  // The UI labels this action "Sign out everywhere", so preserve the
+  // explicit global sign-out behavior for a confirmed user-initiated logout.
   await logoutCognito().catch(() => undefined);
 }
 
@@ -524,7 +570,7 @@ export async function loginWithPasskey() {
     );
   }
 
-  const init = await apiPost('/auth/passkeys/authentication/options', {}, false, 'omit');
+  const init = await apiPost('/auth/passkeys/authentication/options', {}, false);
   if (!init.options || typeof init.challengeId !== 'string') {
     throw new Error('The server returned invalid passkey authentication data.');
   }
@@ -544,7 +590,6 @@ export async function loginWithPasskey() {
       credential: serializeCredential(credential),
     },
     false,
-    'include',
   );
 
   if (!payload.csrfToken || !payload.user || typeof payload.user !== 'object') {
