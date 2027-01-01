@@ -35,6 +35,34 @@ const NAV: Array<{id:View;label:string;icon:any}> = [
 const DASHBOARD_QUERY = `query Dashboard { dashboard { me { id email handle role } points solves rank eventsPlayed certificates passkeys { credentialId friendlyCredentialName } events { id slug title summary status startsAt endsAt requiredChallenges completedChallenges registered } myTeam { id name memberCount isOwner } leaderboard { rank handle points solves } hallOfFame { rank handle points completedEvents } certificatesList { id uuid eventTitle issuedAt verificationUrl credlyStatus } } }`;
 const EVENT_CHALLENGES_QUERY = `query EventChallenges($eventSlug:String!) { challenges(eventSlug:$eventSlug) { id slug title category difficulty points description solved attempts } }`;
 
+const PENDING_SIGNUP_HANDLE_KEY = 'ctf-arisksec.pending-signup-handle';
+const HANDLE_PATTERN = /^[A-Za-z0-9_-]{3,24}$/;
+
+function readPendingSignupHandle(): string {
+  try {
+    const value = window.sessionStorage.getItem(PENDING_SIGNUP_HANDLE_KEY) || '';
+    return HANDLE_PATTERN.test(value) ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+function storePendingSignupHandle(handle: string): void {
+  try {
+    window.sessionStorage.setItem(PENDING_SIGNUP_HANDLE_KEY, handle);
+  } catch {
+    // Verification form still allows the user to enter the handle manually.
+  }
+}
+
+function clearPendingSignupHandle(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_SIGNUP_HANDLE_KEY);
+  } catch {
+    // No action required when browser storage is unavailable.
+  }
+}
+
 export default function App() {
   const [view,setView] = useState<View>('overview');
   const [user,setUser] = useState<User|null>(null);
@@ -50,7 +78,7 @@ export default function App() {
   const [authTab,setAuthTab] = useState<'login'|'register'|'recover'>('login');
   const [authEmail,setAuthEmail] = useState('');
   const [authPassword,setAuthPassword] = useState('');
-  const [handle,setHandle] = useState('');
+  const [handle,setHandle] = useState<string>(() => readPendingSignupHandle());
   const [code,setCode] = useState('');
   const [resetCode,setResetCode] = useState('');
   const [newPassword,setNewPassword] = useState('');
@@ -86,8 +114,92 @@ export default function App() {
   useEffect(()=>{ if (user && selectedEvent) { loadEventChallenges().catch(e=>setError(e.message)); } },[user?.id,selectedEvent,loadEventChallenges]);
   const visibleChallenges = useMemo(()=> eventChallenges.filter(c=>!mobileSearch || `${c.title} ${c.category} ${c.difficulty}`.toLowerCase().includes(mobileSearch.toLowerCase())),[eventChallenges,mobileSearch]);
 
-  async function onRegister(e:FormEvent) { e.preventDefault(); setBusy(true); setError(''); try {const r:any=await register(authEmail,handle,authPassword); setAuthStep(r.nextStep?.signUpStep||''); setSuccess('Account created. Check your email for the verification code.');} catch(err:any){setError(err.message);}finally{setBusy(false);} }
-  async function onConfirmRegister(e:FormEvent){e.preventDefault();setBusy(true);try{const r:any=await confirmRegistration(authEmail,code);notify('Email confirmed. You can now sign in.',true);setAuthTab('login');setAuthStep('');}catch(e:any){setError(e.message);}finally{setBusy(false);}}
+  async function onRegister(e: FormEvent) {
+    e.preventDefault();
+
+    const signupHandle = handle.trim();
+    if (!HANDLE_PATTERN.test(signupHandle)) {
+      setError('Handle must be 3–24 characters and contain only letters, numbers, underscores or hyphens.');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
+    setSuccess('');
+
+    try {
+      const result: any = await register(authEmail.trim(), signupHandle, authPassword);
+      const nextStep = String(result?.nextStep?.signUpStep || '');
+
+      setHandle(signupHandle);
+      if (nextStep === 'CONFIRM_SIGN_UP') {
+        // Only the non-secret Cognito username is kept for this browser tab.
+        // Passwords and verification codes are never persisted.
+        storePendingSignupHandle(signupHandle);
+        setAuthStep(nextStep);
+        setSuccess('Account created. Check your email for the verification code.');
+      } else {
+        clearPendingSignupHandle();
+        setAuthStep(nextStep);
+        setSuccess('Account registration completed. You can now sign in.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Account registration failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onConfirmRegister(e: FormEvent) {
+    e.preventDefault();
+
+    const signupHandle = (handle.trim() || readPendingSignupHandle()).trim();
+    if (!HANDLE_PATTERN.test(signupHandle)) {
+      setError('Enter the original display handle used when creating this account.');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
+    setSuccess('');
+
+    try {
+      await confirmRegistration(signupHandle, code);
+      clearPendingSignupHandle();
+      setHandle(signupHandle);
+      setCode('');
+      notify('Email confirmed. You can now sign in.', true);
+      setAuthTab('login');
+      setAuthStep('');
+    } catch (err: any) {
+      setError(err?.message || 'Email verification failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onResendRegistrationCode() {
+    const signupHandle = (handle.trim() || readPendingSignupHandle()).trim();
+    if (!HANDLE_PATTERN.test(signupHandle)) {
+      setError('Enter the original display handle used when creating this account.');
+      return;
+    }
+
+    setBusy(true);
+    setError('');
+    setSuccess('');
+
+    try {
+      await resendRegistrationCode(signupHandle);
+      setHandle(signupHandle);
+      storePendingSignupHandle(signupHandle);
+      setSuccess('A new verification code has been sent to your email.');
+    } catch (err: any) {
+      setError(err?.message || 'Could not resend the verification code.');
+    } finally {
+      setBusy(false);
+    }
+  }
   async function onLogin(e:FormEvent){e.preventDefault();setBusy(true);setError('');try{const r:any=await login(authEmail,authPassword);if(r.isSignedIn){await finishAuth();}else{setAuthStep(r.nextStep?.signInStep||'');setSuccess('Additional authentication is required to finish sign-in.');}}catch(e:any){setError(e.message);}finally{setBusy(false);}}
   async function onChallengeSignIn(e:FormEvent){e.preventDefault();setBusy(true);try{const r:any=await continueLogin(code);if(r.isSignedIn){await finishAuth();}else{setAuthStep(r.nextStep?.signInStep||'');setCode('');}}catch(e:any){setError(e.message);}finally{setBusy(false);}}
   async function onPasskey(e:FormEvent){e.preventDefault();setBusy(true);setError('');try{const u=await loginWithPasskey();setUser(u);await refresh();setSuccess('Passkey verified. Secure session established.');}catch(e:any){setError(e.message);}finally{setBusy(false);}}
@@ -110,7 +222,7 @@ export default function App() {
     if (!user) trackPageView('/', document.title);
   }, [user, view]);
 
-  if (!user) return <><AuthLayout error={error} success={success} authTab={authTab} setAuthTab={setAuthTab} setAuthStep={setAuthStep} email={authEmail} setEmail={setAuthEmail} password={authPassword} setPassword={setAuthPassword} handle={handle} setHandle={setHandle} code={code} setCode={setCode} resetCode={resetCode} setResetCode={setResetCode} newPassword={newPassword} setNewPassword={setNewPassword} authStep={authStep} resetStep={resetStep} busy={busy} onRegister={onRegister} onLogin={onLogin} onConfirmRegister={onConfirmRegister} onChallengeSignIn={onChallengeSignIn} onPasskey={onPasskey} onRecover={onRecover} onReset={onReset} /><AnalyticsConsent publicPage /></>;
+  if (!user) return <><AuthLayout error={error} success={success} authTab={authTab} setAuthTab={setAuthTab} setAuthStep={setAuthStep} email={authEmail} setEmail={setAuthEmail} password={authPassword} setPassword={setAuthPassword} handle={handle} setHandle={setHandle} code={code} setCode={setCode} resetCode={resetCode} setResetCode={setResetCode} newPassword={newPassword} setNewPassword={setNewPassword} authStep={authStep} resetStep={resetStep} busy={busy} onRegister={onRegister} onLogin={onLogin} onConfirmRegister={onConfirmRegister} onResendRegistrationCode={onResendRegistrationCode} onChallengeSignIn={onChallengeSignIn} onPasskey={onPasskey} onRecover={onRecover} onReset={onReset} /><AnalyticsConsent publicPage /></>;
 
   return <><div className="shell">
     <aside className={`sidebar ${mobileNav?'open':''}`}>
@@ -142,12 +254,12 @@ export default function App() {
 }
 
 function AuthLayout(p:any){
-  const {error,success,authTab,setAuthTab,setAuthStep,email,setEmail,password,setPassword,handle,setHandle,code,setCode,resetCode,setResetCode,newPassword,setNewPassword,authStep,resetStep,busy,onRegister,onLogin,onConfirmRegister,onChallengeSignIn,onPasskey,onRecover,onReset}=p;
+  const {error,success,authTab,setAuthTab,setAuthStep,email,setEmail,password,setPassword,handle,setHandle,code,setCode,resetCode,setResetCode,newPassword,setNewPassword,authStep,resetStep,busy,onRegister,onLogin,onConfirmRegister,onResendRegistrationCode,onChallengeSignIn,onPasskey,onRecover,onReset}=p;
   const challenge = String(authStep||'');
   return <div className="auth-shell"><div className="auth-left"><div className="auth-brand"><div className="brand-mark"><ShieldCheck size={25}/></div><div><b>CTF-arisksec</b><span>GLOBAL CYBER ARENA</span></div></div><div className="auth-hero"><div className="eyebrow"><span className="eyebrow-dot"/> ADVANCED SECURITY COMPETITION</div><h1>Prove your<br/><em>craft.</em> Earn your<br/>place in history.</h1><p>A research-grade CTF platform built for curious minds, rigorous security engineering and verifiable achievement.</p><div className="seo-intro"><h2>Advanced cybersecurity challenges</h2><p>Explore web application security, cloud security, reverse engineering, applied cryptography, post-quantum cryptography and digital forensics in controlled capture-the-flag competitions. Solve evidence-based challenges, build practical security skills and earn verifiable credentials.</p><div><a href="/about.html">About the platform</a><a href="/security.html">Security policy</a><a href="/privacy.html">Privacy notice</a></div></div><div className="auth-points"><div><ShieldCheck/><span><b>Security-first identity</b><small>Passkeys, authenticator MFA and protected sessions</small></span></div><div><Cpu/><span><b>Advanced research tracks</b><small>Cloud, binary, cryptography, PQC and AI security</small></span></div><div><Award/><span><b>Verifiable credentials</b><small>Achievement records and portable digital badges</small></span></div></div></div><div className="auth-footer">© {new Date().getFullYear()} CTF-arisksec · Compete responsibly</div></div><div className="auth-right"><div className="auth-card"><div className="auth-card-head"><div className="eyebrow">MEMBER ACCESS</div><h2>{authTab==='register'?'Create your account':authTab==='recover'?'Reset your password':'Welcome back'}</h2><p>{authTab==='register'?'Create a secure identity to enter the arena.':authTab==='recover'?'If the address belongs to an account, Cognito will send a reset code to its verified email.':'Sign in to continue your research journey.'}</p></div><div className="auth-tabs"><button className={authTab==='login'?'selected':''} onClick={()=>{setAuthTab('login');setAuthStep('');}}>Sign in</button><button className={authTab==='register'?'selected':''} onClick={()=>{setAuthTab('register');setAuthStep('');}}>Create account</button><button className={authTab==='recover'?'selected':''} onClick={()=>setAuthTab('recover')}>Recover</button></div>
     {!isAuthConfigured&&<div className="inline-alert warn"><CircleHelp size={16}/> Cognito configuration is incomplete. Add the Amplify environment variables before enabling account access.</div>}
     {error&&<div className="inline-alert error">{error}</div>}{success&&<div className="inline-alert success">{success}</div>}
-    {authTab==='register'&&challenge.includes('CONFIRM_SIGN_UP')?<form className="auth-form" onSubmit={onConfirmRegister}><label>Email verification code<input value={code} onChange={e=>setCode(e.target.value)} required autoComplete="one-time-code"/></label><button className="primary-button full" disabled={busy}>Verify email <ArrowRight size={16}/></button><button className="text-button" type="button" onClick={()=>resendRegistrationCode(email)}>Resend verification code</button></form>:authTab==='register'?<form className="auth-form" onSubmit={onRegister}><label>Display handle<input value={handle} onChange={e=>setHandle(e.target.value)} minLength={3} maxLength={24} pattern="[A-Za-z0-9_-]{3,24}" required placeholder="security_researcher"/></label><label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="email" placeholder="you@example.com"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} minLength={15} maxLength={128} required autoComplete="new-password" placeholder="15+ characters recommended"/></label><div className="password-hint"><LockKeyhole size={14}/> Use a unique passphrase with at least 15 characters.</div><button className="primary-button full" disabled={busy||!isAuthConfigured}>{busy?'Creating account…':'Create secure account'} <ArrowRight size={16}/></button></form>:authTab==='recover'?(resetStep?<form className="auth-form" onSubmit={onReset}><label>Reset code<input value={resetCode} onChange={e=>setResetCode(e.target.value)} required autoComplete="one-time-code"/></label><label>New password<input type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} minLength={15} maxLength={128} required autoComplete="new-password"/></label><button className="primary-button full" disabled={busy}>Update password <ArrowRight size={16}/></button></form>:<form className="auth-form" onSubmit={onRecover}><label>Verified email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required/></label><button className="primary-button full" disabled={busy}>Send password reset code <ArrowRight size={16}/></button></form>):challenge==='CONFIRM_SIGN_IN_WITH_TOTP_CODE'||challenge==='CONFIRM_SIGN_IN_WITH_EMAIL_CODE'||challenge==='CONFIRM_SIGN_IN_WITH_SMS_CODE'?<form className="auth-form" onSubmit={onChallengeSignIn}><div className="mfa-prompt"><Smartphone size={25}/><b>Verify your identity</b><small>Enter the one-time code from your authenticator app.</small></div><label>Verification code<input value={code} onChange={e=>setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" required/></label><button className="primary-button full" disabled={busy}>Verify and sign in <ArrowRight size={16}/></button></form>:<><form className="auth-form" onSubmit={onLogin}><label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="username" placeholder="you@example.com"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required autoComplete="current-password"/></label><button className="primary-button full" disabled={busy||!isAuthConfigured}>{busy?'Signing in…':'Sign in securely'} <ArrowRight size={16}/></button></form><div className="auth-divider"><span>OR USE A PASSKEY</span></div><form onSubmit={onPasskey}><button className="passkey-button" type="submit" disabled={busy||!isAuthConfigured}><Fingerprint size={20}/> Continue with passkey</button></form><button className="text-button forgot" onClick={()=>setAuthTab('recover')}>Forgot password?</button></>}
+    {authTab==='register'&&challenge.includes('CONFIRM_SIGN_UP')?<form className="auth-form" onSubmit={onConfirmRegister}><label>Display handle<input value={handle} onChange={e=>setHandle(e.target.value)} minLength={3} maxLength={24} pattern="[A-Za-z0-9_-]{3,24}" autoComplete="username" autoCapitalize="none" spellCheck={false} required placeholder="Enter the handle used during registration"/></label><label>Email verification code<input value={code} onChange={e=>setCode(e.target.value)} required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{4,10}" maxLength={10}/></label><button className="primary-button full" disabled={busy}>{busy?'Verifying…':'Verify email'} <ArrowRight size={16}/></button><button className="text-button" type="button" disabled={busy} onClick={onResendRegistrationCode}>Resend verification code</button></form>:authTab==='register'?<form className="auth-form" onSubmit={onRegister}><label>Display handle<input value={handle} onChange={e=>setHandle(e.target.value)} minLength={3} maxLength={24} pattern="[A-Za-z0-9_-]{3,24}" required placeholder="security_researcher"/></label><label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="email" placeholder="you@example.com"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} minLength={15} maxLength={128} required autoComplete="new-password" placeholder="15+ characters recommended"/></label><div className="password-hint"><LockKeyhole size={14}/> Use a unique passphrase with at least 15 characters.</div><button className="primary-button full" disabled={busy||!isAuthConfigured}>{busy?'Creating account…':'Create secure account'} <ArrowRight size={16}/></button></form>:authTab==='recover'?(resetStep?<form className="auth-form" onSubmit={onReset}><label>Reset code<input value={resetCode} onChange={e=>setResetCode(e.target.value)} required autoComplete="one-time-code"/></label><label>New password<input type="password" value={newPassword} onChange={e=>setNewPassword(e.target.value)} minLength={15} maxLength={128} required autoComplete="new-password"/></label><button className="primary-button full" disabled={busy}>Update password <ArrowRight size={16}/></button></form>:<form className="auth-form" onSubmit={onRecover}><label>Verified email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required/></label><button className="primary-button full" disabled={busy}>Send password reset code <ArrowRight size={16}/></button></form>):challenge==='CONFIRM_SIGN_IN_WITH_TOTP_CODE'||challenge==='CONFIRM_SIGN_IN_WITH_EMAIL_CODE'||challenge==='CONFIRM_SIGN_IN_WITH_SMS_CODE'?<form className="auth-form" onSubmit={onChallengeSignIn}><div className="mfa-prompt"><Smartphone size={25}/><b>Verify your identity</b><small>Enter the one-time code from your authenticator app.</small></div><label>Verification code<input value={code} onChange={e=>setCode(e.target.value)} inputMode="numeric" autoComplete="one-time-code" required/></label><button className="primary-button full" disabled={busy}>Verify and sign in <ArrowRight size={16}/></button></form>:<><form className="auth-form" onSubmit={onLogin}><label>Email address<input type="email" value={email} onChange={e=>setEmail(e.target.value)} required autoComplete="username" placeholder="you@example.com"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} required autoComplete="current-password"/></label><button className="primary-button full" disabled={busy||!isAuthConfigured}>{busy?'Signing in…':'Sign in securely'} <ArrowRight size={16}/></button></form><div className="auth-divider"><span>OR USE A PASSKEY</span></div><form onSubmit={onPasskey}><button className="passkey-button" type="submit" disabled={busy||!isAuthConfigured}><Fingerprint size={20}/> Continue with passkey</button></form><button className="text-button forgot" onClick={()=>setAuthTab('recover')}>Forgot password?</button></>}
     <div className="auth-legal"><ShieldCheck size={15}/> Your account is protected by verified identity and encrypted sessions.</div></div></div></div>;
 }
 
