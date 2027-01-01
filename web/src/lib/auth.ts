@@ -1,172 +1,601 @@
 import {
-  signUp, confirmSignUp, resendSignUpCode, signIn, confirmSignIn, signOut,
-  fetchAuthSession, getCurrentUser,
-  setUpTOTP, verifyTOTPSetup, fetchMFAPreference, updateMFAPreference
+  signUp,
+  confirmSignUp,
+  resendSignUpCode,
+  signIn,
+  confirmSignIn,
+  signOut,
+  fetchAuthSession,
+  getCurrentUser,
+  setUpTOTP,
+  verifyTOTPSetup,
+  fetchMFAPreference,
+  updateMFAPreference,
 } from 'aws-amplify/auth';
+
 import { config } from '../config';
 import { rememberCsrf, clearCsrf, csrfForApi } from './graphql';
 
-export const register = (email: string, handle: string, password: string) =>
-  signUp({
-    username: email,
+type ApiPayload = {
+  error?: string;
+  csrfToken?: string;
+  user?: any;
+  [key: string]: any;
+};
+
+const HANDLE_PATTERN = /^[A-Za-z0-9_-]{3,24}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MIN_PASSWORD_LENGTH = 15;
+const MAX_PASSWORD_LENGTH = 128;
+
+function normalizeEmail(email: string): string {
+  const value = email.trim().toLowerCase();
+  if (!EMAIL_PATTERN.test(value) || value.length > 254) {
+    throw new Error('Enter a valid email address.');
+  }
+  return value;
+}
+
+function normalizeHandle(handle: string): string {
+  const value = handle.trim();
+  if (!HANDLE_PATTERN.test(value)) {
+    throw new Error(
+      'Handle must be 3–24 characters and contain only letters, numbers, underscores or hyphens.',
+    );
+  }
+  return value;
+}
+
+function validateNewPassword(password: string): void {
+  if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
+    throw new Error('Use a unique passphrase between 15 and 128 characters.');
+  }
+}
+
+function apiUrl(path: string): string {
+  // API helpers accept only local paths, never an arbitrary external URL.
+  if (!path.startsWith('/') || path.startsWith('//')) {
+    throw new Error('Invalid API path.');
+  }
+
+  const base = new URL(config.apiBase);
+  if (base.protocol !== 'https:' && base.hostname !== 'localhost') {
+    throw new Error('The API must use HTTPS outside local development.');
+  }
+
+  return new URL(path, base).toString();
+}
+
+async function readApiPayload(response: Response): Promise<ApiPayload> {
+  const body = await response.text();
+  if (!body) return {};
+
+  try {
+    return JSON.parse(body) as ApiPayload;
+  } catch {
+    return {};
+  }
+}
+
+function apiError(payload: ApiPayload, status: number): Error {
+  const message =
+    typeof payload.error === 'string' && payload.error.length <= 500
+      ? payload.error
+      : `The security request could not be completed (HTTP ${status}).`;
+  return new Error(message);
+}
+
+/**
+ * This Cognito pool uses email as a sign-in alias.
+ * Therefore the Cognito username must be the user's handle, not their email.
+ * The email is stored as the email attribute and can be used for sign-in.
+ */
+export async function register(email: string, handle: string, password: string) {
+  const normalizedEmail = normalizeEmail(email);
+  const cognitoUsername = normalizeHandle(handle);
+  validateNewPassword(password);
+
+  return signUp({
+    username: cognitoUsername,
     password,
     options: {
       userAttributes: {
-        email,
-        name: handle,
+        email: normalizedEmail,
+        name: cognitoUsername,
         updated_at: String(Math.floor(Date.now() / 1000)),
-        'custom:handle': handle,
+        'custom:handle': cognitoUsername,
       },
     },
   });
-export const confirmRegistration = (email:string, code:string) => confirmSignUp({username:email,confirmationCode:code});
-export const resendRegistrationCode = (email:string) => resendSignUpCode({username:email});
-export const login = (email:string,password:string) => signIn({username:email,password,options:{authFlowType:'USER_SRP_AUTH'}});
-export const continueLogin = (challengeResponse:string) => confirmSignIn({challengeResponse});
-export async function startPasswordReset(email:string) {
-  return apiPost('/auth/password-recovery',{email},false);
 }
-export async function finishPasswordReset(email:string,code:string,newPassword:string) {
-  return apiPut('/auth/password-recovery',{email,confirmationCode:code,newPassword});
+
+/** Confirmation and resend must use the original Cognito username (handle). */
+export async function confirmRegistration(handle: string, code: string) {
+  const username = normalizeHandle(handle);
+  const confirmationCode = code.trim();
+
+  if (!/^[0-9]{4,10}$/.test(confirmationCode)) {
+    throw new Error('Enter the numeric verification code sent to your email.');
+  }
+
+  return confirmSignUp({ username, confirmationCode });
 }
-export const logoutCognito = () => signOut({global:true});
+
+export async function resendRegistrationCode(handle: string) {
+  return resendSignUpCode({ username: normalizeHandle(handle) });
+}
+
+/** Email sign-in is intentional because email is configured as a Cognito alias. */
+export async function login(email: string, password: string) {
+  if (!password) throw new Error('Enter your password.');
+
+  return signIn({
+    username: normalizeEmail(email),
+    password,
+    options: { authFlowType: 'USER_SRP_AUTH' },
+  });
+}
+
+export async function continueLogin(challengeResponse: string) {
+  const response = challengeResponse.trim();
+  if (!response) throw new Error('Enter the requested verification response.');
+  return confirmSignIn({ challengeResponse: response });
+}
+
+export async function startPasswordReset(email: string) {
+  return apiPost('/auth/password-recovery', { email: normalizeEmail(email) }, false);
+}
+
+export async function finishPasswordReset(
+  email: string,
+  code: string,
+  newPassword: string,
+) {
+  validateNewPassword(newPassword);
+  const confirmationCode = code.trim();
+  if (!confirmationCode) throw new Error('Enter the password recovery code.');
+
+  return apiPut('/auth/password-recovery', {
+    email: normalizeEmail(email),
+    confirmationCode,
+    newPassword,
+  });
+}
+
+export const logoutCognito = () => signOut({ global: true });
 export const getMfaState = () => fetchMFAPreference();
+
 export async function startTotp() {
   const setup = await setUpTOTP();
   const uri = setup.getSetupUri('CTF-arisksec');
-  return {uri:uri.href,sharedSecret:setup.sharedSecret};
+
+  // The URI contains the TOTP secret. Do not log or persist it.
+  return { uri: uri.href };
 }
-export const verifyTotp = (code:string) => verifyTOTPSetup({code});
-export const enableTotp = () => updateMFAPreference({totp:'PREFERRED'});
+
+export async function verifyTotp(code: string) {
+  const value = code.trim();
+  if (!/^[0-9]{6}$/.test(value)) {
+    throw new Error('Enter the six-digit authenticator code.');
+  }
+  return verifyTOTPSetup({ code: value });
+}
+
+export const enableTotp = () => updateMFAPreference({ totp: 'PREFERRED' });
 
 async function cognitoTokens() {
   const session = await fetchAuthSession();
-  if (!session.tokens?.accessToken || !session.tokens?.idToken) throw new Error('Your sign-in session is missing. Please sign in again.');
-  return {accessToken:session.tokens.accessToken.toString(),idToken:session.tokens.idToken.toString()};
+  const accessToken = session.tokens?.accessToken;
+  const idToken = session.tokens?.idToken;
+
+  if (!accessToken || !idToken) {
+    throw new Error('Your sign-in session is missing. Please sign in again.');
+  }
+
+  return {
+    accessToken: accessToken.toString(),
+    idToken: idToken.toString(),
+  };
 }
-async function apiPost(path:string,body:any,csrf=true) {
-  const headers:Record<string,string>={'Content-Type':'application/json',Accept:'application/json'};
-  if (csrf) headers['X-CSRF-Token']=await csrfForApi();
-  const response=await fetch(`${config.apiBase}${path}`,{method:'POST',credentials:'include',headers,body:JSON.stringify(body)});
-  const payload=await response.json().catch(()=>({}));
-  if(!response.ok) throw new Error(payload.error||'The security request could not be completed.');
+
+async function apiPost(
+  path: string,
+  body: unknown,
+  requireCsrf = true,
+): Promise<ApiPayload> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+
+  if (requireCsrf) headers['X-CSRF-Token'] = await csrfForApi();
+
+  const response = await fetch(apiUrl(path), {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify(body),
+    cache: 'no-store',
+    redirect: 'error',
+  });
+
+  const payload = await readApiPayload(response);
+  if (!response.ok) throw apiError(payload, response.status);
   return payload;
 }
-async function apiPut(path:string,body:any) {
-  const headers:Record<string,string>={'Content-Type':'application/json',Accept:'application/json'};
-  const response=await fetch(`${config.apiBase}${path}`,{method:'PUT',credentials:'include',headers,body:JSON.stringify(body)});
-  if(response.status===204) return {ok:true};
-  const payload=await response.json().catch(()=>({}));
-  if(!response.ok) throw new Error(payload.error||'The security request could not be completed.');
+
+async function apiPut(path: string, body: unknown): Promise<ApiPayload> {
+  const response = await fetch(apiUrl(path), {
+    method: 'PUT',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+    cache: 'no-store',
+    redirect: 'error',
+  });
+
+  if (response.status === 204) return { ok: true };
+
+  const payload = await readApiPayload(response);
+  if (!response.ok) throw apiError(payload, response.status);
   return payload;
 }
+
 export async function openBackendSession() {
-  const payload=await apiPost('/auth/session',await cognitoTokens(),false);
+  const payload = await apiPost('/auth/session', await cognitoTokens(), false);
+
+  if (!payload.csrfToken || !payload.user || typeof payload.user !== 'object') {
+    throw new Error('The API did not establish a valid authenticated session.');
+  }
+
   rememberCsrf(payload.csrfToken);
   return payload.user;
 }
+
 export async function restoreBackendSession() {
-  const response=await fetch(`${config.apiBase}/auth/session`,{credentials:'include',headers:{Accept:'application/json'}});
-  if(!response.ok){clearCsrf();return null;}
-  const payload=await response.json(); rememberCsrf(payload.csrfToken||''); return payload.user??null;
+  const response = await fetch(apiUrl('/auth/session'), {
+    credentials: 'include',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+    redirect: 'error',
+  });
+
+  if (!response.ok) {
+    clearCsrf();
+    return null;
+  }
+
+  const payload = await readApiPayload(response);
+  if (!payload.csrfToken || !payload.user || typeof payload.user !== 'object') {
+    clearCsrf();
+    return null;
+  }
+
+  rememberCsrf(payload.csrfToken);
+  return payload.user;
 }
+
 export async function closeBackendSession() {
   const csrf = await csrfForApi();
-  const response = await fetch(`${config.apiBase}/auth/session`, {
-    method: 'DELETE', credentials: 'include',
-    headers: { 'X-CSRF-Token': csrf, 'Content-Type': 'application/json' }
+  const response = await fetch(apiUrl('/auth/session'), {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: {
+      Accept: 'application/json',
+      'X-CSRF-Token': csrf,
+    },
+    cache: 'no-store',
+    redirect: 'error',
   });
+
   if (!response.ok) {
-    // The Rails cookie is HttpOnly, so the browser cannot safely clear it
-    // itself. Keep the UI signed in and report failure unless the server
-    // confirms revocation of all local sessions.
-    throw new Error('Secure sign-out could not be confirmed. Check your connection and retry.');
+    // The Rails cookie is HttpOnly; the browser must not try to clear it.
+    // Treat logout as successful only after the backend confirms revocation.
+    throw new Error(
+      'Secure sign-out could not be confirmed. Check your connection and retry.',
+    );
   }
+
   clearCsrf();
   await logoutCognito().catch(() => undefined);
 }
-export async function currentCognitoUser() { return getCurrentUser(); }
 
-function fromB64Url(value:string):ArrayBuffer {
-  const normalized=value.replace(/-/g,'+').replace(/_/g,'/');
-  const padded=normalized+'='.repeat((4-normalized.length%4)%4);
-  const binary=atob(padded); const bytes=new Uint8Array(binary.length);
-  for(let i=0;i<binary.length;i++) bytes[i]=binary.charCodeAt(i);
+export async function currentCognitoUser() {
+  return getCurrentUser();
+}
+
+function fromB64Url(value: string): ArrayBuffer {
+  if (!value || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new Error('The server returned invalid WebAuthn challenge data.');
+  }
+
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
   return bytes.buffer;
 }
-function toB64Url(value:ArrayBuffer):string {
-  const bytes=new Uint8Array(value); let binary='';
-  for(let i=0;i<bytes.byteLength;i++) binary+=String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-}
-function creationOptions(raw:any):PublicKeyCredentialCreationOptions {
-  const options=raw as any;
-  return {...options,challenge:fromB64Url(options.challenge),user:{...options.user,id:fromB64Url(options.user.id)},
-    excludeCredentials:(options.excludeCredentials||[]).map((c:any)=>({...c,id:fromB64Url(c.id)}))} as PublicKeyCredentialCreationOptions;
-}
-function requestOptions(raw:any):PublicKeyCredentialRequestOptions {
-  const options=raw as any;
-  return {...options,challenge:fromB64Url(options.challenge),allowCredentials:(options.allowCredentials||[]).map((c:any)=>({...c,id:fromB64Url(c.id)}))} as PublicKeyCredentialRequestOptions;
-}
-function serializeCredential(credential:PublicKeyCredential) {
-  const response=credential.response;
-  const base:any={id:credential.id,rawId:toB64Url(credential.rawId),type:credential.type,clientExtensionResults:credential.getClientExtensionResults(),authenticatorAttachment:credential.authenticatorAttachment};
-  if(response instanceof AuthenticatorAttestationResponse) return {...base,response:{attestationObject:toB64Url(response.attestationObject),clientDataJSON:toB64Url(response.clientDataJSON),transports:response.getTransports?.()||[]}};
-  if(response instanceof AuthenticatorAssertionResponse) return {...base,response:{authenticatorData:toB64Url(response.authenticatorData),clientDataJSON:toB64Url(response.clientDataJSON),signature:toB64Url(response.signature),userHandle:response.userHandle?toB64Url(response.userHandle):null}};
-  throw new Error('The authenticator returned an unsupported credential response.');
-}
-async function reauthenticateForSensitiveAction(email:string) {
-  const password=window.prompt('Re-enter your account password to authorize this passkey change.');
-  if(!password) throw new Error('Recent authentication is required.');
-  await signOut({global:false}).catch(()=>undefined);
-  let result:any=await signIn({username:email,password,options:{authFlowType:'USER_SRP_AUTH'}});
-  let step=result.nextStep?.signInStep;
-  if(step==='CONTINUE_SIGN_IN_WITH_MFA_SETUP_SELECTION' || step==='CONTINUE_SIGN_IN_WITH_MFA_SELECTION') {
-    result=await confirmSignIn({challengeResponse:'TOTP'});
-    step=result.nextStep?.signInStep;
+
+function toB64Url(value: ArrayBuffer): string {
+  const bytes = new Uint8Array(value);
+  let binary = '';
+
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
   }
-  if(step==='CONTINUE_SIGN_IN_WITH_TOTP_SETUP') {
-    const setupUri=result.nextStep.totpSetupDetails.getSetupUri('CTF-arisksec').href;
-    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(setupUri).catch(()=>undefined);
-    window.alert('TOTP setup is required. The authenticator setup URI was copied when clipboard access was available. Complete authenticator setup, then retry this action.');
-    throw new Error('Enable TOTP MFA and sign in again before changing passkeys.');
-  }
-  if(step==='CONFIRM_SIGN_IN_WITH_TOTP_CODE') {
-    const code=window.prompt('Enter the current six-digit authenticator code.');
-    if(!code) throw new Error('TOTP verification is required.');
-    result=await confirmSignIn({challengeResponse:code.trim()});
-  }
-  if(!result.isSignedIn) throw new Error('Complete Cognito reauthentication before changing passkeys.');
-  await apiPost('/auth/reauthenticate',await cognitoTokens(),true);
+
+  return btoa(binary)
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
 }
 
-export async function addPasskey(email:string) {
-  if(!navigator.credentials?.create) throw new Error('This browser does not support passkeys. Use a recent browser over HTTPS.');
-  await reauthenticateForSensitiveAction(email);
-  const init=await apiPost('/auth/passkeys/registration/options',{});
-  const credential=await navigator.credentials.create({publicKey:creationOptions(init.options)});
-  if(!(credential instanceof PublicKeyCredential)) throw new Error('Passkey registration was cancelled.');
-  await apiPost('/auth/passkeys/registration/verify',{challengeId:init.challengeId,credential:serializeCredential(credential),label:'My passkey'});
+function creationOptions(raw: unknown): PublicKeyCredentialCreationOptions {
+  const options = raw as any;
+
+  if (
+    !options ||
+    typeof options.challenge !== 'string' ||
+    !options.user ||
+    typeof options.user.id !== 'string'
+  ) {
+    throw new Error('The server returned invalid passkey registration options.');
+  }
+
+  return {
+    ...options,
+    challenge: fromB64Url(options.challenge),
+    user: { ...options.user, id: fromB64Url(options.user.id) },
+    excludeCredentials: (options.excludeCredentials || []).map((item: any) => ({
+      ...item,
+      id: fromB64Url(item.id),
+    })),
+  } as PublicKeyCredentialCreationOptions;
 }
+
+function requestOptions(raw: unknown): PublicKeyCredentialRequestOptions {
+  const options = raw as any;
+
+  if (!options || typeof options.challenge !== 'string') {
+    throw new Error('The server returned invalid passkey authentication options.');
+  }
+
+  return {
+    ...options,
+    challenge: fromB64Url(options.challenge),
+    allowCredentials: (options.allowCredentials || []).map((item: any) => ({
+      ...item,
+      id: fromB64Url(item.id),
+    })),
+  } as PublicKeyCredentialRequestOptions;
+}
+
+function serializeCredential(credential: PublicKeyCredential) {
+  const response = credential.response;
+  const base = {
+    id: credential.id,
+    rawId: toB64Url(credential.rawId),
+    type: credential.type,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    authenticatorAttachment: credential.authenticatorAttachment,
+  };
+
+  if (response instanceof AuthenticatorAttestationResponse) {
+    return {
+      ...base,
+      response: {
+        attestationObject: toB64Url(response.attestationObject),
+        clientDataJSON: toB64Url(response.clientDataJSON),
+        transports: response.getTransports?.() || [],
+      },
+    };
+  }
+
+  if (response instanceof AuthenticatorAssertionResponse) {
+    return {
+      ...base,
+      response: {
+        authenticatorData: toB64Url(response.authenticatorData),
+        clientDataJSON: toB64Url(response.clientDataJSON),
+        signature: toB64Url(response.signature),
+        userHandle: response.userHandle ? toB64Url(response.userHandle) : null,
+      },
+    };
+  }
+
+  throw new Error('The authenticator returned an unsupported credential response.');
+}
+
+async function reauthenticateForSensitiveAction(email: string) {
+  if (!window.isSecureContext) {
+    throw new Error('Sensitive account changes require a secure HTTPS session.');
+  }
+
+  const usernameAlias = normalizeEmail(email);
+  const password = window.prompt(
+    'Re-enter your account password to authorize this passkey change.',
+  );
+  if (!password) throw new Error('Recent authentication is required.');
+
+  // Start a fresh SRP authentication before the backend accepts this sensitive action.
+  await signOut({ global: false }).catch(() => undefined);
+
+  let result: any = await signIn({
+    username: usernameAlias,
+    password,
+    options: { authFlowType: 'USER_SRP_AUTH' },
+  });
+  let step = result.nextStep?.signInStep;
+
+  if (
+    step === 'CONTINUE_SIGN_IN_WITH_MFA_SETUP_SELECTION' ||
+    step === 'CONTINUE_SIGN_IN_WITH_MFA_SELECTION'
+  ) {
+    result = await confirmSignIn({ challengeResponse: 'TOTP' });
+    step = result.nextStep?.signInStep;
+  }
+
+  if (step === 'CONTINUE_SIGN_IN_WITH_TOTP_SETUP') {
+    const setupUri =
+      result.nextStep.totpSetupDetails.getSetupUri('CTF-arisksec').href;
+
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(setupUri).catch(() => undefined);
+    }
+
+    window.alert(
+      'TOTP setup is required. Complete authenticator setup, then retry this action.',
+    );
+    throw new Error('Enable TOTP MFA and sign in again before changing passkeys.');
+  }
+
+  if (step === 'CONFIRM_SIGN_IN_WITH_TOTP_CODE') {
+    const code = window.prompt('Enter the current six-digit authenticator code.');
+    if (!code || !/^[0-9]{6}$/.test(code.trim())) {
+      throw new Error('A valid six-digit TOTP code is required.');
+    }
+    result = await confirmSignIn({ challengeResponse: code.trim() });
+  }
+
+  if (!result.isSignedIn) {
+    throw new Error('Complete Cognito reauthentication before changing passkeys.');
+  }
+
+  await apiPost('/auth/reauthenticate', await cognitoTokens(), true);
+}
+
+export async function addPasskey(email: string) {
+  if (
+    !window.isSecureContext ||
+    !navigator.credentials?.create ||
+    typeof PublicKeyCredential === 'undefined'
+  ) {
+    throw new Error(
+      'This browser does not support passkeys. Use a recent browser over HTTPS.',
+    );
+  }
+
+  await reauthenticateForSensitiveAction(email);
+
+  const init = await apiPost('/auth/passkeys/registration/options', {});
+  if (!init.options || typeof init.challengeId !== 'string') {
+    throw new Error('The server returned invalid passkey registration data.');
+  }
+
+  const credential = await navigator.credentials.create({
+    publicKey: creationOptions(init.options),
+  });
+
+  if (!(credential instanceof PublicKeyCredential)) {
+    throw new Error('Passkey registration was cancelled.');
+  }
+
+  await apiPost('/auth/passkeys/registration/verify', {
+    challengeId: init.challengeId,
+    credential: serializeCredential(credential),
+    label: 'My passkey',
+  });
+}
+
 export async function loginWithPasskey() {
-  if(!navigator.credentials?.get) throw new Error('This browser does not support passkeys. Use a recent browser over HTTPS.');
-  const init=await apiPost('/auth/passkeys/authentication/options',{},false);
-  const credential=await navigator.credentials.get({publicKey:requestOptions(init.options)});
-  if(!(credential instanceof PublicKeyCredential)) throw new Error('Passkey sign-in was cancelled.');
-  const payload=await apiPost('/auth/passkeys/authentication/verify',{challengeId:init.challengeId,credential:serializeCredential(credential)},false);
+  if (
+    !window.isSecureContext ||
+    !navigator.credentials?.get ||
+    typeof PublicKeyCredential === 'undefined'
+  ) {
+    throw new Error(
+      'This browser does not support passkeys. Use a recent browser over HTTPS.',
+    );
+  }
+
+  const init = await apiPost('/auth/passkeys/authentication/options', {}, false);
+  if (!init.options || typeof init.challengeId !== 'string') {
+    throw new Error('The server returned invalid passkey authentication data.');
+  }
+
+  const credential = await navigator.credentials.get({
+    publicKey: requestOptions(init.options),
+  });
+
+  if (!(credential instanceof PublicKeyCredential)) {
+    throw new Error('Passkey sign-in was cancelled.');
+  }
+
+  const payload = await apiPost(
+    '/auth/passkeys/authentication/verify',
+    {
+      challengeId: init.challengeId,
+      credential: serializeCredential(credential),
+    },
+    false,
+  );
+
+  if (!payload.csrfToken || !payload.user || typeof payload.user !== 'object') {
+    throw new Error('The API did not establish a valid passkey session.');
+  }
+
   rememberCsrf(payload.csrfToken);
   return payload.user;
 }
+
 export async function listPasskeys() {
-  const csrf=await csrfForApi();
-  const response=await fetch(`${config.apiBase}/graphql`,{method:'POST',credentials:'include',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify({query:'query { myPasskeys { credentialId friendlyCredentialName } }'})});
-  if(!response.ok)return [];
-  const payload=await response.json(); if(payload.errors?.length) throw new Error(payload.errors[0].message);
-  return payload.data.myPasskeys||[];
+  const csrf = await csrfForApi();
+  const response = await fetch(apiUrl('/graphql'), {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'X-CSRF-Token': csrf,
+    },
+    body: JSON.stringify({
+      query: 'query { myPasskeys { credentialId friendlyCredentialName } }',
+    }),
+    cache: 'no-store',
+    redirect: 'error',
+  });
+
+  const payload = await readApiPayload(response);
+  if (!response.ok) throw apiError(payload, response.status);
+
+  if (payload.errors?.length) {
+    throw new Error(payload.errors[0]?.message || 'Could not retrieve passkeys.');
+  }
+
+  return Array.isArray(payload.data?.myPasskeys) ? payload.data.myPasskeys : [];
 }
-export async function deletePasskey(credentialId:string,email:string) {
+
+export async function deletePasskey(credentialId: string, email: string) {
+  if (!credentialId || credentialId.length > 1024) {
+    throw new Error('Invalid passkey identifier.');
+  }
+
   await reauthenticateForSensitiveAction(email);
-  const csrf=await csrfForApi();
-  const response=await fetch(`${config.apiBase}/auth/passkeys/${encodeURIComponent(credentialId)}`,{method:'DELETE',credentials:'include',headers:{'X-CSRF-Token':csrf}});
-  if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'Could not remove passkey.');}
+  const csrf = await csrfForApi();
+
+  const response = await fetch(
+    apiUrl(`/auth/passkeys/${encodeURIComponent(credentialId)}`),
+    {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'X-CSRF-Token': csrf,
+      },
+      cache: 'no-store',
+      redirect: 'error',
+    },
+  );
+
+  if (!response.ok) {
+    const payload = await readApiPayload(response);
+    throw apiError(payload, response.status);
+  }
 }
